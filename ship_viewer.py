@@ -1,19 +1,29 @@
 import os
 import argparse
+import copy
 import csv
 import re
 import json
+import queue
 import shutil
 import subprocess
 import sys
 import ctypes
 import ctypes.wintypes
 import tkinter as tk
+import tkinter.font as tkfont
 import threading
 import traceback
 from tkinter import ttk, filedialog, messagebox, simpledialog
 from tkinter.scrolledtext import ScrolledText
 from datetime import datetime, timezone
+
+if not getattr(sys, "frozen", False):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import microsoft_save_backend as microsoft_backend
+import microsoft_save_safety as microsoft_safety
+import microsoft_transaction_registry as microsoft_registry
 
 
 # Portable app paths
@@ -27,23 +37,30 @@ else:
 # App metadata + settings path
 APP_NAME = "NMS Corvette Build Share Tool"
 APP_VENDOR = "CoDrazen"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.1.0-beta"
 
 
 def default_settings_dir() -> str:
     if os.name == "nt":
         local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
         if local_app_data:
-            return os.path.join(local_app_data, APP_VENDOR, APP_NAME)
+            return os.path.join(local_app_data, APP_VENDOR, APP_NAME, "cross-platform")
     return APP_DIR
 
 
 SETTINGS_DIR = default_settings_dir()
 SETTINGS_PATH = os.path.join(SETTINGS_DIR, "nms_corvette_tool_settings.json")
 
-# Portable bundled EXE path
-LIBNOM_EXE = os.path.join(RUNTIME_DIR, "libNOM", "libNOM.io.cli.exe")
+# Bundled converter path for the current operating system
+if sys.platform.startswith("linux"):
+    LIBNOM_EXE = os.path.join(RUNTIME_DIR, "libNOM", "Linux", "libNOM.io.cli.linux-x64")
+    MICROSOFT_HELPER = os.path.join(RUNTIME_DIR, "libNOM", "Linux", "MicrosoftSaveHelper")
+else:
+    LIBNOM_EXE = os.path.join(RUNTIME_DIR, "libNOM", "Windows", "libNOM.io.cli.exe")
+    MICROSOFT_HELPER = os.path.join(RUNTIME_DIR, "libNOM", "Windows", "MicrosoftSaveHelper.exe")
+MICROSOFT_REGISTRY = os.path.join(SETTINGS_DIR, "microsoft-transactions")
 APP_ICON_ICO = os.path.join(RUNTIME_DIR, "icons", "nms-app-icon-galaxy-nobg-256.ico")
+APP_ICON_PNG = os.path.join(RUNTIME_DIR, "icons", "nms-app-icon-galaxy-nobg-256.png")
 
 # Set via run_debug.bat to print pairing diagnostics to the terminal
 DEBUG_PAIRING = os.environ.get("NMS_CORVETTE_DEBUG_PAIRING", "").strip().lower() in {
@@ -82,6 +99,8 @@ PLATFORM_LABEL_TO_VALUE = {
 
 def default_workspace_root_for_save(save_folder: str) -> str:
     save_folder = os.path.abspath(save_folder)
+    if microsoft_container_type(save_folder):
+        return os.path.join(SETTINGS_DIR, "MicrosoftWorkspace")
     parent = os.path.dirname(save_folder)
     return os.path.join(parent, TOOL_ROOT_NAME)
 
@@ -194,9 +213,298 @@ def resolve_platform_format(save_folder: str, preferred_save_file: str, selected
     )
 
 
+def microsoft_container_type(folder: str) -> str:
+    """Recognize native containers without opening or changing their contents."""
+    try:
+        with os.scandir(folder) as entries:
+            children = list(entries)
+        for entry in children:
+            if entry.name.lower() == "containers.index" and entry.is_file():
+                return "wgs"
+        for entry in children:
+            if (entry.is_dir() and re.fullmatch(r"Slot\d+(?:Auto|Manual)", entry.name, re.IGNORECASE)
+                    and os.path.isfile(os.path.join(entry.path, "data"))):
+                return "xgs"
+        if (re.fullmatch(r"Slot\d+(?:Auto|Manual)", os.path.basename(os.path.normpath(folder)), re.IGNORECASE)
+                and os.path.isfile(os.path.join(folder, "data"))):
+            return "xgs"
+    except OSError:
+        pass
+    return ""
+
+
+def find_microsoft_save_containers(local_app_data: str) -> list[tuple[str, str]]:
+    """Find native NMS Microsoft containers in the current Windows profile."""
+    if not local_app_data or not local_app_data.strip():
+        return []
+    packages = os.path.join(local_app_data, "Packages")
+    found = []
+    try:
+        with os.scandir(packages) as entries:
+            package_dirs = sorted(
+                (entry.path for entry in entries if entry.is_dir()
+                 and entry.name.lower().startswith("hellogames.nomanssky_")),
+                key=str.casefold,
+            )
+    except OSError:
+        return []
+    for package in package_dirs:
+        for kind in ("wgs", "xgs"):
+            root = os.path.join(package, "SystemAppData", kind)
+            try:
+                with os.scandir(root) as entries:
+                    candidates = [root] + sorted(
+                        (entry.path for entry in entries if entry.is_dir()), key=str.casefold
+                    )
+            except OSError:
+                continue
+            for candidate in candidates:
+                if microsoft_container_type(candidate) == kind:
+                    found.append((kind, candidate))
+    return found
+
+
+def steam_library_paths(home: str) -> list[str]:
+    roots = [
+        os.path.join(home, ".steam", "steam"),
+        os.path.join(home, ".steam", "root"),
+        os.path.join(home, ".local", "share", "Steam"),
+        os.path.join(home, ".var", "app", "com.valvesoftware.Steam", ".local", "share", "Steam"),
+    ]
+    libraries = []
+    seen = set()
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for path in [root] + _steam_library_config_paths(root):
+            key = os.path.normcase(os.path.realpath(path))
+            if key not in seen:
+                seen.add(key)
+                libraries.append(path)
+    return libraries
+
+
+def _steam_library_config_paths(root: str) -> list[str]:
+    config = os.path.join(root, "steamapps", "libraryfolders.vdf")
+    try:
+        with open(config, "r", encoding="utf-8-sig") as stream:
+            content = stream.read(2 * 1024 * 1024)
+    except (OSError, UnicodeError):
+        return []
+    paths = re.findall(r'"path"\s*"((?:[^"\\]|\\.)*)"', content, re.IGNORECASE)
+    return [p.replace('\\\\', '\\').replace('\\"', '"') for p in paths if p]
+
+
+def find_local_save_folders(appdata: str = "", local_app_data: str = "",
+                            home: str = "", system: str = "") -> list[tuple[str, str, bool]]:
+    """Return (label, path, selectable) candidates from bounded common locations."""
+    system = system or sys.platform
+    nms_roots = []
+    if system.startswith("win") and appdata:
+        nms_roots.append(os.path.join(appdata, "HelloGames", "NMS"))
+    elif system.startswith("linux"):
+        for library in steam_library_paths(home or os.path.expanduser("~")):
+            nms_roots.append(os.path.join(library, "steamapps", "compatdata", "275850", "pfx",
+                                          "drive_c", "users", "steamuser", "AppData", "Roaming",
+                                          "HelloGames", "NMS"))
+    results = []
+    seen = set()
+    for root in nms_roots:
+        try:
+            with os.scandir(root) as entries:
+                profiles = sorted((e for e in entries if e.is_dir()), key=lambda e: e.name.casefold())
+        except OSError:
+            continue
+        for profile in profiles:
+            name = profile.name.lower()
+            if re.fullmatch(r"st_\d+", name):
+                label = "Steam"
+            elif name == "defaultuser" and system.startswith("win"):
+                label = "DefaultUser (GOG or other, experimental)"
+            else:
+                continue
+            if not list_save_slots(profile.path):
+                continue
+            key = os.path.normcase(os.path.realpath(profile.path))
+            if key not in seen:
+                seen.add(key)
+                results.append((label, profile.path, True))
+    if system.startswith("win"):
+        for kind, path in find_microsoft_save_containers(local_app_data):
+            try:
+                microsoft_backend.resolve_pair(path)
+                selectable = os.path.isfile(MICROSOFT_HELPER)
+            except (OSError, ValueError, microsoft_safety.SaveSafetyError):
+                selectable = False
+            if selectable and kind == "wgs":
+                continue
+            status = "experimental" if selectable else "not supported yet"
+            results.append((f"Microsoft {kind.upper()} ({status})", path, selectable))
+    return results
+
+
+def choose_local_save_folder(parent) -> str:
+    locations = find_local_save_folders(os.environ.get("APPDATA", ""),
+                                        os.environ.get("LOCALAPPDATA", ""))
+    if not locations:
+        messagebox.showinfo("Find Local Saves", "No saves were found in the common locations checked.\n\n"
+                            "You can still choose a save folder manually.", parent=parent)
+        return ""
+
+    dialog = tk.Toplevel(parent)
+    dialog.title("Find Local Saves")
+    owner = parent.winfo_toplevel()
+    dialog.transient(owner)
+    dialog.configure(background="#1e1e1e")
+    dialog._icon_images = apply_app_icon(dialog)
+    dialog.minsize(550, 320)
+    owner.update_idletasks()
+    width = min(880, dialog.winfo_screenwidth())
+    height = min(460, dialog.winfo_screenheight())
+    x = owner.winfo_rootx() + (owner.winfo_width() - width) // 2
+    y = owner.winfo_rooty() + (owner.winfo_height() - height) // 2
+    dialog.geometry(f"{width}x{height}{x:+d}{y:+d}")
+
+    def refresh_title_bar(_event=None):
+        def apply_if_open():
+            if dialog.winfo_exists():
+                apply_windows_title_bar_theme(dialog)
+        dialog.after_idle(apply_if_open)
+
+    dialog.bind("<Map>", refresh_title_bar, add="+")
+    style = ttk.Style(dialog)
+    try:
+        row_height = max(30, tkfont.nametofont("TkDefaultFont", root=dialog).metrics("linespace") + 14)
+    except tk.TclError:
+        row_height = 30
+    style.configure("SaveFinder.Treeview", background="#282d2b", fieldbackground="#282d2b",
+                    foreground="#e6e6e6", bordercolor="#49524c", rowheight=row_height,
+                    relief="flat")
+    style.map("SaveFinder.Treeview", background=[("selected", "#365f42")],
+              foreground=[("selected", "#f2fff4")])
+    style.configure("SaveFinder.Treeview.Heading", background="#343c37", foreground="#f1f3f1",
+                    relief="flat", padding=(8, 7))
+    style.map("SaveFinder.Treeview.Heading", background=[("active", "#414d45")])
+    for orientation in ("Vertical", "Horizontal"):
+        scrollbar_style = f"SaveFinder.{orientation}.TScrollbar"
+        style.configure(scrollbar_style, background="#49524c", troughcolor="#222725",
+                        arrowcolor="#e6e6e6", bordercolor="#282d2b",
+                        lightcolor="#49524c", darkcolor="#49524c")
+        style.map(scrollbar_style, background=[("active", "#657169")])
+
+    frame = ttk.Frame(dialog, padding=16)
+    frame.pack(fill="both", expand=True)
+    frame.columnconfigure(0, weight=1)
+    frame.rowconfigure(2, weight=1)
+    ttk.Label(frame, text="Choose a local save", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
+    ttk.Label(frame, text="Select a folder below, or cancel to browse manually.",
+              style="Hint.TLabel").grid(row=1, column=0, sticky="w", pady=(3, 10))
+    listing_frame = ttk.Frame(frame)
+    listing_frame.grid(row=2, column=0, sticky="nsew")
+    listing = ttk.Treeview(listing_frame, columns=("platform", "status", "folder"),
+                           show="headings", selectmode="browse", height=4, style="SaveFinder.Treeview")
+    listing.heading("platform", text="Source", anchor="w")
+    listing.heading("status", text="Status", anchor="w")
+    listing.heading("folder", text="Save folder", anchor="w")
+    listing.column("platform", width=165, minwidth=110, stretch=False, anchor="w")
+    listing.column("status", width=130, minwidth=100, stretch=False, anchor="w")
+    listing.column("folder", width=480, minwidth=220, stretch=True, anchor="w")
+    listing.tag_configure("unsupported", foreground="#a7a7a7")
+    vertical = ttk.Scrollbar(listing_frame, orient="vertical", command=listing.yview,
+                             style="SaveFinder.Vertical.TScrollbar")
+    horizontal = ttk.Scrollbar(frame, orient="horizontal", command=listing.xview,
+                               style="SaveFinder.Horizontal.TScrollbar")
+    listing.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+    vertical.pack(side="right", fill="y")
+    listing.pack(side="left", fill="both", expand=True)
+    horizontal.grid(row=3, column=0, sticky="ew")
+    for index, (label, path, selectable) in enumerate(locations):
+        if not selectable:
+            source, status = label.split(" (", 1)[0], "Not supported"
+        elif "experimental" in label.lower():
+            source = "GOG / DefaultUser" if label.startswith("DefaultUser") else label.split(" (", 1)[0]
+            status = "Experimental"
+        else:
+            source, status = label, "Available"
+        listing.insert("", "end", iid=str(index), values=(source, status, path),
+                       tags=() if selectable else ("unsupported",))
+    selected = [""]
+    selection_hint = tk.StringVar(value="Select a save folder to continue.")
+    selected_path = tk.StringVar(value="")
+    ttk.Label(frame, textvariable=selection_hint, style="Hint.TLabel").grid(row=4, column=0, sticky="w", pady=(10, 3))
+    path_field = tk.Entry(frame, textvariable=selected_path, state="readonly", relief="flat",
+                          readonlybackground="#282d2b", foreground="#d1ded5",
+                          insertbackground="#e6e6e6", highlightthickness=1,
+                          highlightbackground="#49524c", highlightcolor="#548760")
+    path_field.grid(row=5, column=0, sticky="ew", ipady=5)
+
+    def use_selected():
+        items = listing.selection()
+        if not items:
+            return
+        _, path, selectable = locations[int(items[0])]
+        if not selectable:
+            messagebox.showwarning("Save Not Available",
+                                   "This save folder cannot be used yet. A matching Microsoft XGS/WGS pair and helper are required.",
+                                   parent=dialog)
+            return
+        selected[0] = path
+        dialog.destroy()
+
+    buttons = ttk.Frame(frame)
+    buttons.grid(row=6, column=0, sticky="ew", pady=(10, 0))
+    ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="right")
+    use_button = ttk.Button(buttons, text="Use Selected", command=use_selected,
+                            style="Accent.TButton", state="disabled")
+    use_button.pack(side="right", padx=(0, 8))
+
+    def update_selection(_event=None):
+        items = listing.selection()
+        if not items:
+            selected_path.set("")
+            selection_hint.set("Select a save folder to continue.")
+            use_button.state(["disabled"])
+            return
+        _, path, selectable = locations[int(items[0])]
+        selected_path.set(path)
+        selection_hint.set("Selected save folder:" if selectable else
+                           "A matching Microsoft XGS/WGS pair and helper are required.")
+        use_button.state(["!disabled"] if selectable else ["disabled"])
+
+    listing.bind("<<TreeviewSelect>>", update_selection)
+    listing.bind("<Double-Button-1>", lambda _event: use_selected())
+    listing.bind("<Return>", lambda _event: use_selected())
+    dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+    dialog.bind("<Escape>", lambda _event: dialog.destroy())
+    dialog.grab_set()
+    listing.focus_set()
+    parent.wait_window(dialog)
+    return selected[0]
+
+
+def reject_native_microsoft_folder(parent, folder: str) -> bool:
+    if not microsoft_container_type(folder):
+        return False
+    try:
+        pair = microsoft_backend.resolve_pair(folder)
+        microsoft_backend.list_slots(pair)
+        if not os.path.isfile(MICROSOFT_HELPER):
+            raise FileNotFoundError("The Microsoft save helper is missing.")
+        return False
+    except (OSError, ValueError, microsoft_safety.SaveSafetyError) as error:
+        messagebox.showwarning("Microsoft Save Unavailable",
+                               f"A matching XGS/WGS account pair is required.\n\n{error}\n\nNo files have been changed.",
+                               parent=parent)
+        return True
+
+
 def apply_app_icon(root: tk.Tk):
     try:
-        if os.path.isfile(APP_ICON_ICO):
+        if sys.platform.startswith("linux") and os.path.isfile(APP_ICON_PNG):
+            icon = tk.PhotoImage(master=root, file=APP_ICON_PNG)
+            root.iconphoto(True, icon)
+            return (icon,)
+        if os.name == "nt" and os.path.isfile(APP_ICON_ICO):
             root.iconbitmap(APP_ICON_ICO)
     except Exception:
         pass
@@ -316,11 +624,33 @@ def apply_dark_theme(root: tk.Tk):
     style.configure("TLabel", background="#1e1e1e", foreground="#e6e6e6")
     style.configure("Hint.TLabel", background="#1e1e1e", foreground="#a7a7a7")
     style.configure("Path.TLabel", background="#1e1e1e", foreground="#cfd7e6")
+    root._ui_fonts = []
+    try:
+        base_font = tkfont.nametofont("TkDefaultFont", root=root)
+        heading_font = base_font.copy()
+        heading_font.configure(weight="bold", size=abs(int(base_font.cget("size"))) + 2)
+        label_font = base_font.copy()
+        label_font.configure(weight="bold")
+        root._ui_fonts.extend((heading_font, label_font))
+        style.configure("Heading.TLabel", font=heading_font)
+        style.configure("CardTitle.TLabel", font=label_font)
+    except tk.TclError:
+        pass
+    style.configure("Card.TFrame", background="#282d2b", borderwidth=0, relief="flat")
+    style.configure("CardBody.TFrame", background="#282d2b")
+    style.configure("Card.TLabel", background="#282d2b", foreground="#e6e6e6")
+    style.configure("CardTitle.TLabel", background="#282d2b", foreground="#f1f3f1")
+    style.configure("CardHint.TLabel", background="#282d2b", foreground="#b6bfb8")
+    style.configure("CardPath.TLabel", background="#282d2b", foreground="#d1ded5")
+    style.configure("Warning.TLabel", background="#282d2b", foreground="#edc878")
 
     style.configure(
         "TButton",
         background="#2a2a2a",
         foreground="#e6e6e6",
+        bordercolor="#49524c",
+        lightcolor="#49524c",
+        darkcolor="#49524c",
         padding=(10, 6)
     )
     style.map(
@@ -333,6 +663,9 @@ def apply_dark_theme(root: tk.Tk):
         "Accent.TButton",
         background="#365f42",
         foreground="#f2fff4",
+        bordercolor="#548760",
+        lightcolor="#548760",
+        darkcolor="#548760",
         padding=(12, 6)
     )
     style.map(
@@ -346,6 +679,9 @@ def apply_dark_theme(root: tk.Tk):
         fieldbackground="#2a2a2a",
         background="#2a2a2a",
         foreground="#e6e6e6",
+        bordercolor="#49524c",
+        lightcolor="#49524c",
+        darkcolor="#49524c",
         arrowcolor="#e6e6e6"
     )
     style.map(
@@ -356,12 +692,32 @@ def apply_dark_theme(root: tk.Tk):
 
     style.configure("TNotebook", background="#1e1e1e", borderwidth=0)
     style.configure("TNotebook.Tab", background="#2a2a2a", foreground="#e6e6e6", padding=(12, 6))
-    style.map("TNotebook.Tab", background=[("selected", "#3a3a3a")])
+    style.map(
+        "TNotebook.Tab",
+        padding=[("selected", (12, 6))],
+        background=[("selected", "#365f42"), ("active", "#3a3a3a")],
+        foreground=[("selected", "#f2fff4")],
+        lightcolor=[("selected", "#548760")],
+        darkcolor=[("selected", "#25452f")],
+    )
 
     style.configure("TSeparator", background="#333333")
     style.configure("TLabelframe", background="#1e1e1e", foreground="#e6e6e6")
     style.configure("TLabelframe.Label", background="#1e1e1e", foreground="#e6e6e6")
     style.configure("TCheckbutton", background="#1e1e1e", foreground="#e6e6e6")
+    if sys.platform.startswith("linux"):
+        # Tk's file picker uses Treeview colors for its icon-list canvas.
+        style.configure("Treeview", background="#1e1e1e", foreground="#e6e6e6")
+        style.configure(
+            "TEntry", fieldbackground="#2a2a2a", foreground="#e6e6e6",
+            insertcolor="#e6e6e6", selectbackground="#365f42", selectforeground="#f2fff4",
+        )
+        style.map(
+            "TEntry", fieldbackground=[("readonly", "#2a2a2a"), ("disabled", "#2a2a2a")],
+            foreground=[("readonly", "#e6e6e6"), ("disabled", "#777777")],
+            selectbackground=[("!focus", "#365f42"), ("focus", "#365f42")],
+            selectforeground=[("!focus", "#f2fff4"), ("focus", "#f2fff4")],
+        )
 
 
 # -----------------------------
@@ -453,10 +809,15 @@ def list_save_slots(save_folder: str) -> list[dict]:
 
 def slot_display_label(slot_info: dict) -> str:
     s = slot_info["slot"]
-    a = slot_info["auto_file"]
-    r = slot_info["restore_file"]
+    name = slot_info.get("save_name", "")
+    difficulty = slot_info.get("difficulty", "")
+    label = f"Slot {s}"
+    if name:
+        label += f": {name}"
+    if difficulty:
+        label += f" ({difficulty})"
     suffix = "" if slot_info.get("both") else " (incomplete)"
-    return f"Slot {s}  [{a} + {r}]{suffix}"
+    return label + suffix
 
 
 def mf_name_for_save(save_name: str) -> str:
@@ -601,7 +962,8 @@ def _windows_no_console_startupinfo():
     return startupinfo, creationflags
 
 
-def _run_libnom(args: list[str], cwd: str | None = None, input_text: str | None = None) -> str:
+def _run_libnom(args: list[str], cwd: str | None = None, input_text: str | None = None,
+                timeout: float | None = None) -> str:
     startupinfo, creationflags = _windows_no_console_startupinfo()
 
     if os.path.isfile(LIBNOM_EXE):
@@ -609,9 +971,25 @@ def _run_libnom(args: list[str], cwd: str | None = None, input_text: str | None 
     else:
         raise FileNotFoundError(
             "libNOM CLI not found.\n\n"
-            f"Expected EXE:\n  {LIBNOM_EXE}\n\n"
-            "Fix: put libNOM.io.cli.exe inside the app's libNOM folder."
+            f"Expected converter:\n  {LIBNOM_EXE}\n\n"
+            "Restore the converter for your operating system to this location."
         )
+
+    env = None
+    if sys.platform.startswith("linux"):
+        icu_dir = os.path.join(os.path.dirname(LIBNOM_EXE), "icu")
+        for library in (
+            "libicudata.so.70", "libicudata.so.70.1",
+            "libicui18n.so.70", "libicui18n.so.70.1",
+            "libicuuc.so.70", "libicuuc.so.70.1",
+        ):
+            if not os.path.isfile(os.path.join(icu_dir, library)):
+                raise FileNotFoundError(f"Bundled ICU library is missing: {os.path.join(icu_dir, library)}")
+        env = os.environ.copy()
+        existing_library_path = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (icu_dir, existing_library_path)))
+        env["DOTNET_SYSTEM_GLOBALIZATION_APPLOCALICU"] = "70.1"
+        env["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] = "0"
 
     p = subprocess.run(
         cmd,
@@ -622,10 +1000,155 @@ def _run_libnom(args: list[str], cwd: str | None = None, input_text: str | None 
         shell=False,
         startupinfo=startupinfo,
         creationflags=creationflags,
+        env=env,
+        timeout=timeout,
         capture_output=True,
         check=True
     )
     return (p.stdout or "") + (("\n" + p.stderr) if p.stderr else "")
+
+
+def microsoft_helper():
+    if not os.path.isfile(MICROSOFT_HELPER):
+        raise FileNotFoundError(f"Microsoft save helper is missing: {MICROSOFT_HELPER}")
+    env = None
+    if sys.platform.startswith("linux"):
+        icu_dir = os.path.join(os.path.dirname(MICROSOFT_HELPER), "icu")
+        for name in ("libicudata.so.70", "libicui18n.so.70", "libicuuc.so.70"):
+            if not os.path.isfile(os.path.join(icu_dir, name)):
+                raise FileNotFoundError(f"Bundled ICU library is missing: {name}")
+        env = os.environ.copy()
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (icu_dir, env.get("LD_LIBRARY_PATH", ""))))
+        env["DOTNET_SYSTEM_GLOBALIZATION_APPLOCALICU"] = "70.1"
+        env["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] = "0"
+    return microsoft_backend.MicrosoftHelper([MICROSOFT_HELPER], env=env)
+
+
+def load_microsoft_restore(folder, slot_number, work_dir, save_id):
+    """Read a paired Microsoft restore point while detecting external changes."""
+    pair = microsoft_backend.resolve_pair(folder)
+    helper = microsoft_helper()
+    before = microsoft_safety.snapshot(pair.root, pair.subtrees)
+    index = microsoft_backend.parse_index((pair.wgs / "containers.index").read_bytes())
+    name = f"Slot{slot_number}Manual"
+    if name not in index["entries"]:
+        raise RuntimeError("The selected Microsoft restore point is missing.")
+    collection_index = (slot_number - 1) * 2 + 1
+    microsoft_backend._matching_payloads(pair, helper, name, collection_index, index)
+    data = helper.read(pair.wgs, collection_index)
+    if microsoft_safety.snapshot(pair.root, pair.subtrees) != before:
+        raise RuntimeError("The Microsoft save changed while loading. Please load it again.")
+    clean_work_json(work_dir, save_id, slot_number)
+    output = stable_work_json_path(work_dir, save_id, slot_number)
+    with open(output, "w", encoding="utf-8") as stream:
+        json.dump(data, stream, ensure_ascii=False)
+    return output, data, before
+
+
+def parse_slot_metadata(output: str) -> dict:
+    """Extract display-only fields from libNOM's Analyze output."""
+    fields = {}
+    for line in output.splitlines():
+        match = re.match(r"^\s*(SaveName|Difficulty):\s*(.*?)\s*$", line)
+        if not match:
+            continue
+        value = " ".join(match.group(2).split())[:80]
+        if value and value.lower() not in {"unknown", "invalid", "none"}:
+            fields[{"SaveName": "save_name", "Difficulty": "difficulty"}[match.group(1)]] = value
+    return fields
+
+
+def slot_metadata_fingerprint(folder: str, restore_file: str):
+    """Detect changes to either the restore point or its companion metadata."""
+    paths = (os.path.join(folder, restore_file), os.path.join(folder, mf_name_for_save(restore_file)))
+    result = []
+    for index, path in enumerate(paths):
+        try:
+            stat = os.stat(path)
+            result.append((stat.st_size, stat.st_mtime_ns))
+        except OSError:
+            if index == 0:
+                return None
+            result.append(None)
+    return tuple(result)
+
+
+class SlotMetadataLoader:
+    """Run at most one metadata scan per tab without calling Tk from a worker."""
+
+    def __init__(self, tab):
+        self.tab = tab
+        self._lock = threading.Lock()
+        self._generation = 0
+        self._pending = None
+        self._worker = None
+        self._results = queue.Queue()
+        self._polling = False
+
+    def request(self, folder: str, slots: list[dict]):
+        with self._lock:
+            self._generation += 1
+            generation = self._generation
+            self._pending = (generation, folder, [(s["slot"], s["restore_file"]) for s in slots])
+            if self._worker is None:
+                self._worker = threading.Thread(target=self._run, daemon=True)
+                self._worker.start()
+        if not self._polling:
+            self._polling = True
+            self.tab.after(150, self._poll)
+
+    def _run(self):
+        while True:
+            with self._lock:
+                job = self._pending
+                self._pending = None
+                if job is None:
+                    self._worker = None
+                    return
+            generation, folder, slots = job
+            for slot_number, restore_file in slots:
+                with self._lock:
+                    if generation != self._generation:
+                        break
+                fingerprint = slot_metadata_fingerprint(folder, restore_file)
+                if fingerprint is None:
+                    continue
+                try:
+                    output = _run_libnom(["Analyze", "-I", os.path.join(folder, restore_file)], timeout=45)
+                    metadata = parse_slot_metadata(output)
+                except (OSError, subprocess.SubprocessError, ValueError):
+                    continue
+                if metadata and fingerprint == slot_metadata_fingerprint(folder, restore_file):
+                    self._results.put((generation, folder, slot_number, restore_file, fingerprint, metadata))
+            self._results.put((generation, folder, None, None, None, None))
+
+    def _poll(self):
+        finished = False
+        while True:
+            try:
+                generation, folder, slot_number, restore_file, fingerprint, metadata = self._results.get_nowait()
+            except queue.Empty:
+                break
+            with self._lock:
+                current = generation == self._generation
+            if not current:
+                continue
+            if slot_number is None:
+                finished = True
+            elif (self.tab.save_folder.get() == folder and
+                  fingerprint == slot_metadata_fingerprint(folder, restore_file)):
+                for slot in self.tab._slots:
+                    if slot["slot"] == slot_number and slot["restore_file"] == restore_file:
+                        slot.update(metadata)
+                        selected = self.tab.slot_combo.current()
+                        self.tab.slot_combo["values"] = [slot_display_label(s) for s in self.tab._slots]
+                        if 0 <= selected < len(self.tab._slots):
+                            self.tab.slot_combo.current(selected)
+                        break
+        if finished:
+            self._polling = False
+        else:
+            self.tab.after(150, self._poll)
 
 
 def run_convert_savehg_to_json(save_folder: str, save_file_name: str, work_dir: str, save_id: str, slot_num: int) -> str:
@@ -830,26 +1353,103 @@ def resource_seed_hex(res: dict) -> str:
 # Safety checks
 # -----------------------------
 
-def is_nms_running() -> bool:
-    possible = {"nms.exe", "nomanssky.exe"}
+NMS_PROCESS_NAMES = {"nms.exe", "nomanssky.exe"}
+
+
+def _windows_game_process_status(tasklist_command: str) -> bool | None:
     try:
         startupinfo, creationflags = _windows_no_console_startupinfo()
         out = subprocess.check_output(
-            ["tasklist", "/FO", "CSV", "/NH"],
+            [tasklist_command, "/FO", "CSV", "/NH"],
             text=True,
-            errors="ignore",
+            errors="replace",
             startupinfo=startupinfo,
-            creationflags=creationflags
+            creationflags=creationflags,
+            timeout=15,
         )
-        for row in csv.reader(out.splitlines()):
-            if not row:
-                continue
-            image_name = (row[0] or "").strip().strip('"').lower()
-            if image_name in possible:
+        rows = list(csv.reader(out.splitlines(), strict=True))
+        if not rows or any(len(row) < 5 for row in rows):
+            return None
+        for row in rows:
+            if row[0].strip().casefold() in NMS_PROCESS_NAMES:
                 return True
         return False
-    except Exception:
-        return False
+    except (OSError, subprocess.SubprocessError, csv.Error):
+        return None
+
+
+def _linux_game_process_status(proc_dir: str = "/proc") -> bool | None:
+    try:
+        process_ids = [name for name in os.listdir(proc_dir) if name.isdigit()]
+    except OSError:
+        return None
+    if not process_ids:
+        return None
+
+    incomplete = False
+    for process_id in process_ids:
+        try:
+            with open(os.path.join(proc_dir, process_id, "comm"), "r", encoding="utf-8", errors="replace") as f:
+                process_name = f.read().strip().casefold()
+            if process_name in NMS_PROCESS_NAMES:
+                return True
+            with open(os.path.join(proc_dir, process_id, "cmdline"), "rb") as f:
+                arguments = f.read().split(b"\0")
+            for argument in arguments:
+                name = argument.decode("utf-8", errors="replace").replace("\\", "/").rsplit("/", 1)[-1].casefold()
+                if name in NMS_PROCESS_NAMES:
+                    return True
+        except (FileNotFoundError, ProcessLookupError):
+            # Processes can exit while /proc is being scanned.
+            continue
+        except OSError:
+            incomplete = True
+    return None if incomplete else False
+
+
+def _is_wsl() -> bool | None:
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    try:
+        with open("/proc/sys/kernel/osrelease", "r", encoding="utf-8") as f:
+            return "microsoft" in f.read().casefold()
+    except OSError:
+        return None
+
+
+def is_nms_running() -> bool | None:
+    """Return None when the running-game check cannot be completed safely."""
+    if os.name == "nt":
+        return _windows_game_process_status("tasklist")
+    if not sys.platform.startswith("linux"):
+        return None
+
+    linux_status = _linux_game_process_status()
+    if linux_status is True:
+        return True
+    wsl_status = _is_wsl()
+    if wsl_status is None:
+        return None
+    if not wsl_status:
+        return linux_status
+
+    tasklist = shutil.which("tasklist.exe")
+    if not tasklist and os.path.isfile("/mnt/c/Windows/System32/tasklist.exe"):
+        tasklist = "/mnt/c/Windows/System32/tasklist.exe"
+    windows_status = _windows_game_process_status(tasklist) if tasklist else None
+    if windows_status is True:
+        return True
+    if linux_status is None or windows_status is None:
+        return None
+    return False
+
+
+def require_game_stopped() -> None:
+    status = is_nms_running()
+    if status is True:
+        raise RuntimeError("No Man's Sky appears to be running. Close the game before importing.")
+    if status is None:
+        raise RuntimeError("Could not verify whether No Man's Sky is running. Import is blocked until the check works.")
 
 
 def get_primary_ship_index(root: dict):
@@ -980,18 +1580,21 @@ def get_active_ship_reference(root: dict) -> tuple[int | None, str]:
     return primary_i, active_seed
 
 
-def base_matches_active_ship(root: dict, base: dict, paired_seed: str = "") -> tuple[bool, int | None, int | None, str]:
+def base_matches_active_ship(root: dict, base: dict, paired_seed: str = "") -> tuple[bool | None, int | None, int | None, str]:
     primary_i, active_seed = get_active_ship_reference(root)
-    _ship, base_ship_i, _link_method = find_shipownership_entry_for_base(root, base)
+    base_ship, base_ship_i, _link_method = find_shipownership_entry_for_base(root, base)
 
-    if primary_i is not None and base_ship_i is not None:
+    active_ship = get_shipownership_entry(root, primary_i) if primary_i is not None else {}
+    if active_ship and base_ship_i is not None and looks_like_corvette_record(base_ship):
         return base_ship_i == primary_i, primary_i, base_ship_i, active_seed
 
-    fallback_seed = (paired_seed or "").lower()
-    if active_seed and fallback_seed:
-        return active_seed == fallback_seed, primary_i, base_ship_i, active_seed
+    active_resource = active_ship.get("Resource") if active_ship else None
+    active_filename = normalize_filename(active_resource.get("Filename")) if isinstance(active_resource, dict) else ""
+    if active_filename.startswith("MODELS/COMMON/SPACECRAFT/") and "/BIGGS/" not in active_filename:
+        return False, primary_i, base_ship_i, active_seed
 
-    return False, primary_i, base_ship_i, active_seed
+    # A seed alone cannot verify which ship owns this base.
+    return None, primary_i, base_ship_i, active_seed
 
 
 # -----------------------------
@@ -1067,84 +1670,6 @@ def looks_like_corvette_record(obj: dict) -> bool:
     return "/BIGGS/" in fn_u
 
 
-def walk_collect_corvette_records(node, out_list, in_shipownership=False):
-    if isinstance(node, dict):
-        if looks_like_corvette_record(node):
-            out_list.append((node, in_shipownership))
-        for k, v in node.items():
-            walk_collect_corvette_records(v, out_list, in_shipownership or (k == "ShipOwnership"))
-    elif isinstance(node, list):
-        for it in node:
-            walk_collect_corvette_records(it, out_list, in_shipownership)
-
-
-def seed_hex_to_unix(seed_hex: str) -> int | None:
-    if not isinstance(seed_hex, str) or not seed_hex.lower().startswith("0x"):
-        return None
-    try:
-        return int(seed_hex, 16)
-    except Exception:
-        return None
-
-
-def seed_hex_to_prefixes(seed_hex: str) -> list[str]:
-    val = seed_hex_to_unix(seed_hex)
-    if val is None:
-        return []
-    s = str(val)
-    prefixes = [s]
-    for drop in (1, 2, 3):
-        if len(s) > drop:
-            prefixes.append(s[:-drop])
-    out = []
-    for p in prefixes:
-        if p not in out:
-            out.append(p)
-    return out
-
-
-def collect_unix_timestamps_anywhere(node) -> set[int]:
-    out = set()
-
-    def rec(x):
-        if isinstance(x, dict):
-            for v in x.values():
-                rec(v)
-        elif isinstance(x, list):
-            for it in x:
-                rec(it)
-        elif isinstance(x, int):
-            if 946684800 <= x <= 4102444800:
-                out.add(x)
-        elif isinstance(x, str) and x.isdigit():
-            try:
-                iv = int(x)
-                if 946684800 <= iv <= 4102444800:
-                    out.add(iv)
-            except Exception:
-                pass
-
-    rec(node)
-    return out
-
-
-def score_match(base_ts: set[int], seed_unix: int, prefixes: list[str]) -> int:
-    if seed_unix in base_ts:
-        return 300
-
-    for window, sc in ((10, 250), (120, 200), (600, 160)):
-        for t in base_ts:
-            if abs(t - seed_unix) <= window:
-                return sc
-
-    base_strs = [str(t) for t in base_ts]
-    for i, p in enumerate(prefixes):
-        if p and any(s.startswith(p) for s in base_strs):
-            return [140, 120, 100, 80][min(i, 3)]
-
-    return 0
-
-
 def format_corvette_display_name(nm: str, seed_hex: str) -> str:
     if isinstance(nm, str) and nm.strip():
         return nm.strip()
@@ -1167,75 +1692,8 @@ def corvette_info_from_shipownership_entry(ship: dict):
     }
 
 
-def pair_bases_to_corvette_info_by_seed_heuristic(
-    root: dict,
-    ship_bases: list[dict],
-    excluded_base_indices: set[int] | None = None,
-    excluded_seed_keys: set[str] | None = None,
-) -> dict[int, dict]:
-    excluded_base_indices = set(excluded_base_indices or ())
-    excluded_seed_keys = {s.lower() for s in (excluded_seed_keys or set()) if isinstance(s, str) and s}
-
-    raw_records = []
-    walk_collect_corvette_records(root, raw_records)
-
-    seen = set()
-    records = []
-    for rec, in_shipownership in raw_records:
-        nm_raw = rec.get("Name", "")
-        nm_raw = nm_raw if isinstance(nm_raw, str) else ""
-        seed_hex = deep_get(rec, ["Resource", "Seed"], default=[None, None])[1]
-
-        if not isinstance(seed_hex, str) or not seed_hex.lower().startswith("0x"):
-            continue
-
-        seed_unix = seed_hex_to_unix(seed_hex)
-        if seed_unix is None:
-            continue
-
-        display_name = format_corvette_display_name(nm_raw, seed_hex)
-
-        key = seed_hex.lower()
-        if key in seen or key in excluded_seed_keys:
-            continue
-        seen.add(key)
-
-        prefixes = seed_hex_to_prefixes(seed_hex)
-        boost = 5 if in_shipownership else 0
-        records.append((display_name, seed_hex, seed_unix, prefixes, boost))
-
-    base_ts_list = [collect_unix_timestamps_anywhere(b) for b in ship_bases]
-
-    candidates = []
-    for base_i, base_ts in enumerate(base_ts_list):
-        if base_i in excluded_base_indices:
-            continue
-        for (display_name, seed_hex, seed_unix, prefixes, boost) in records:
-            sc = score_match(base_ts, seed_unix, prefixes)
-            if sc > 0:
-                candidates.append((sc, boost, base_i, display_name, seed_hex))
-
-    candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
-
-    assigned_base = set(excluded_base_indices)
-    assigned_seed = set(excluded_seed_keys)
-    mapping = {}
-
-    for sc, boost, base_i, display_name, seed_hex in candidates:
-        if base_i in assigned_base:
-            continue
-        if seed_hex.lower() in assigned_seed:
-            continue
-        mapping[base_i] = {"name": display_name, "seed": seed_hex.lower()}
-        assigned_base.add(base_i)
-        assigned_seed.add(seed_hex.lower())
-
-    return mapping
-
-
 def pair_bases_to_corvette_info(root: dict, ship_bases: list[dict]) -> dict[int, dict]:
     mapping = {}
-    claimed_seeds = set()
 
     for base_i, base in enumerate(ship_bases):
         ship, ship_i, pairing_method = find_shipownership_entry_for_base(root, base)
@@ -1252,28 +1710,10 @@ def pair_bases_to_corvette_info(root: dict, ship_bases: list[dict]) -> dict[int,
             "ship_index": ship_i,
             "pairing": pairing_method or "userdata_index",
         }
-        claimed_seeds.add(info["seed"].lower())
-
-    fallback = pair_bases_to_corvette_info_by_seed_heuristic(
-        root,
-        ship_bases,
-        excluded_base_indices=set(mapping),
-        excluded_seed_keys=claimed_seeds,
-    )
-
-    for base_i, info in fallback.items():
-        if base_i not in mapping:
-            mapping[base_i] = {
-                "name": info["name"],
-                "seed": info["seed"],
-                "pairing": "seed_heuristic",
-            }
 
     if DEBUG_PAIRING:
         print("\n=== DEBUG: Corvette pairing ===")
-        raw_records = []
-        walk_collect_corvette_records(root, raw_records)
-        print(f"Bases={len(ship_bases)} Records={len(raw_records)}\n")
+        print(f"Bases={len(ship_bases)}\n")
         for i, b in enumerate(ship_bases):
             ga = b.get("GalacticAddress")
             _ship, ship_i, link_method = find_shipownership_entry_for_base(root, b)
@@ -1401,19 +1841,106 @@ def build_wrapper(objects: list, name: str, author: str) -> dict:
 
 def pre_convert_warning_gate(parent_window) -> bool:
     warnings = []
-    if is_nms_running():
+    game_status = is_nms_running()
+    if game_status is True:
         warnings.append(
             "• No Man’s Sky appears to be RUNNING.\n"
             "  Close the game before converting to avoid corrupt/partial data."
         )
+    elif game_status is None:
+        warnings.append(
+            "• The app could not check whether No Man's Sky is running.\n"
+            "  Close the game before converting. Importing is blocked until the check works."
+        )
 
     warnings.append(
         "• Make sure the Corvette you want to export/import is NOT your active ship.\n"
-        "  Switch to a different ship in-game, save, then fully close the game."
+        "  Switch to a different ship and exit it to create a fresh restore point.\n"
+        "  Confirm the restore point was saved, then fully close the game."
     )
 
     msg = "Before converting your save:\n\n" + "\n\n".join(warnings) + "\n\nContinue anyway?"
     return messagebox.askokcancel("Safety check", msg, parent=parent_window)
+
+
+def confirm_unverified_corvette(parent_window, action_name: str) -> bool:
+    dialog = tk.Toplevel(parent_window)
+    dialog.title("Can't verify selected Corvette")
+    dialog.transient(parent_window.winfo_toplevel())
+    dialog.resizable(False, False)
+    dialog.configure(background="#1e1e1e")
+    decision = [False]
+
+    def finish(continue_anyway=False):
+        decision[0] = continue_anyway
+        dialog.destroy()
+
+    content = ttk.Frame(dialog, padding=18)
+    content.pack(fill="both", expand=True)
+    ttk.Label(
+        content,
+        text=(
+            "The app cannot verify whether the selected Corvette is your active ship.\n\n"
+            "Switch to a different ship, create a fresh restore point, and fully close "
+            f"the game before you {action_name.lower()}.\n\nContinue anyway?"
+        ),
+        wraplength=440,
+        justify="left",
+    ).pack(fill="x")
+    buttons = ttk.Frame(content)
+    buttons.pack(fill="x", pady=(16, 0))
+    cancel = ttk.Button(buttons, text="Cancel", default="active", command=finish)
+    cancel.pack(side="right")
+    proceed = ttk.Button(buttons, text="Continue anyway", command=lambda: finish(True))
+    proceed.pack(side="right", padx=(0, 8))
+
+    def on_return(_event):
+        finish(dialog.focus_get() == proceed)
+        return "break"
+
+    dialog.protocol("WM_DELETE_WINDOW", finish)
+    dialog.bind("<Escape>", lambda _event: finish())
+    dialog.bind("<Return>", on_return)
+    dialog.grab_set()
+    cancel.focus_set()
+    dialog.wait_window()
+    return decision[0]
+
+
+def resolve_pending_microsoft_transactions(parent) -> bool:
+    owner = getattr(parent, "root_app", parent)
+    if getattr(owner, "_critical_microsoft_write", False):
+        return False
+    try:
+        records = microsoft_registry.list_records(MICROSOFT_REGISTRY)
+    except Exception as error:
+        messagebox.showerror("Microsoft recovery required",
+                             f"Could not inspect pending Microsoft transactions.\n\n{error}", parent=parent)
+        return False
+    for record in records:
+        if (record["owner_pid"] != os.getpid() and
+                microsoft_registry._owner_alive(record["owner_pid"])):
+            messagebox.showwarning("Microsoft operation in progress",
+                                   "Another app instance may still be working with this save. "
+                                   "Wait for it to finish before importing or recovering.", parent=parent)
+            return False
+        message = ("An earlier Microsoft save operation did not finish.\n\n"
+                   f"Backup: {record['backup']}\n\n"
+                   "Close the game and let Xbox synchronization finish, then restore the verified backup?\n"
+                   "If the files changed externally, automatic recovery will stop without overwriting them.")
+        if not messagebox.askyesno("Microsoft recovery required", message, parent=parent):
+            return False
+        try:
+            require_game_stopped()
+            microsoft_registry.recover_registered(MICROSOFT_REGISTRY, record["source"],
+                                                    record["backup"], require_game_stopped,
+                                                    allow_own_process=True)
+        except Exception as error:
+            messagebox.showerror("Microsoft recovery incomplete",
+                                 f"The backup and recovery record were preserved.\n\n{error}", parent=parent)
+            return False
+        messagebox.showinfo("Microsoft recovery", "The pending operation was recovered.", parent=parent)
+    return True
 
 
 # -----------------------------
@@ -1426,6 +1953,7 @@ class App(tk.Tk):
         self.settings = load_app_settings()
         self.workspace_root_override = str(self.settings.get("workspace_root", "") or "").strip()
         self._tracked_work_roots = normalize_recent_work_roots(self.settings.get("recent_work_roots", []))
+        self._critical_microsoft_write = False
         self._cleanup_tracked_work_roots()
 
         apply_dark_theme(self)
@@ -1437,14 +1965,27 @@ class App(tk.Tk):
         for delay in (0, 50, 200, 500):
             self.after(delay, self._refresh_title_bar_theme)
 
+        header = ttk.Frame(self, padding=(18, 12, 18, 10))
+        header.pack(fill="x")
+        try:
+            self._header_icon = tk.PhotoImage(master=self, file=APP_ICON_PNG).subsample(8, 8)
+            ttk.Label(header, image=self._header_icon).pack(side="left", padx=(0, 12))
+        except tk.TclError:
+            self._header_icon = None
+        title = ttk.Frame(header)
+        title.pack(side="left", fill="x", expand=True)
+        ttk.Label(title, text=APP_NAME, style="Heading.TLabel").pack(anchor="w")
+        ttk.Label(title, text="Corvette build sharing for No Man's Sky", style="Hint.TLabel").pack(anchor="w", pady=(2, 0))
+
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True)
 
         self.export_tab = ExportTab(nb, self)
         self.import_tab = ImportTab(nb, self)
 
-        nb.add(self.export_tab, text="Export")
-        nb.add(self.import_tab, text="Import")
+        nb.add(self.export_tab, text="Export Build")
+        nb.add(self.import_tab, text="Import Build")
+        self.after(500, lambda: resolve_pending_microsoft_transactions(self))
 
     def _refresh_title_bar_theme(self, *_):
         self.after_idle(lambda: apply_windows_title_bar_theme(self))
@@ -1507,6 +2048,9 @@ class App(tk.Tk):
             clean_transient_work_root(work_root)
 
     def _on_close(self):
+        if self._critical_microsoft_write:
+            messagebox.showwarning("Import in progress", "Please wait for the Microsoft save operation to finish.", parent=self)
+            return
         if self._any_operation_busy():
             msg = (
                 "An export or import operation is still running.\n\n"
@@ -1549,6 +2093,7 @@ class ExportTab(ttk.Frame):
         self.ship_names_only = []
         self.ship_seeds = []
         self.last_loaded_root = None
+        self._microsoft_snapshot = None
         self.active_seed = ""
         self.platform_format = ""
 
@@ -1561,80 +2106,83 @@ class ExportTab(ttk.Frame):
         self.import_work_dir = ""
         self.save_id = ""
 
-        top = ttk.Frame(self)
-        top.pack(fill="x")
-
         self._busy = False
-
-        self.choose_folder_btn = ttk.Button(top, text="Choose SAVE Folder (Export)", command=self.choose_folder)
-        self.choose_folder_btn.pack(side="left")
-        ttk.Label(top, textvariable=self.save_folder_display, style="Path.TLabel").pack(side="left", padx=10, fill="x", expand=True)
-
-        self.convert_btn = ttk.Button(top, text="Convert + Load Corvettes", command=self.convert_and_load)
-        self.convert_btn.pack(side="left", padx=10)
-
-        self.export_btn = ttk.Button(top, text="Export Build", command=self.export_selected, state="disabled", style="Accent.TButton")
-        self.export_btn.pack(side="left", padx=10)
-
-        self.status_var = tk.StringVar(value="Ready.")
-        ttk.Label(top, textvariable=self.status_var).pack(side="right")
-
+        self._slot_metadata_loader = SlotMetadataLoader(self)
         ttk.Label(
             self,
-            text="Choose a save folder, close the game, then convert the slot you want to read.",
+            text="Export: Save a Corvette build from a game save as a JSON file.",
+            style="Heading.TLabel",
+        ).pack(fill="x", pady=(2, 0))
+        ttk.Label(
+            self,
+            text="Choose a save folder and slot. Convert + Load reads that slot's restore point.",
             style="Hint.TLabel"
-        ).pack(fill="x", pady=(8, 0))
+        ).pack(fill="x", pady=(4, 0))
 
-        workspace_row = ttk.Frame(self)
-        workspace_row.pack(fill="x", pady=(10, 0))
-        ttk.Label(workspace_row, text="Workspace Root:").pack(side="left")
-        self.choose_workspace_btn = ttk.Button(workspace_row, text="Choose Workspace Root", command=self.choose_workspace_root)
-        self.choose_workspace_btn.pack(side="left", padx=(8, 0))
-        self.default_workspace_btn = ttk.Button(workspace_row, text="Use Default", command=self.use_default_workspace_root)
+        locations = ttk.Frame(self, style="Card.TFrame", padding=14)
+        locations.pack(fill="x", pady=(14, 0))
+        locations.columnconfigure(1, weight=1)
+        ttk.Label(locations, text="Source save folder", style="CardTitle.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 14))
+        ttk.Label(locations, textvariable=self.save_folder_display, style="CardPath.TLabel").grid(row=0, column=1, sticky="ew")
+        folder_actions = ttk.Frame(locations, style="CardBody.TFrame")
+        folder_actions.grid(row=0, column=2, sticky="e", padx=(12, 0))
+        self.find_local_btn = ttk.Button(folder_actions, text="Find Local Saves", command=self.find_local_folder)
+        self.find_local_btn.pack(side="left", padx=(0, 8))
+        self.choose_folder_btn = ttk.Button(folder_actions, text="Choose Source Save Folder", command=self.choose_folder)
+        self.choose_folder_btn.pack(side="left")
+        if sys.platform.startswith("linux"):
+            ttk.Label(locations, text="Folder chooser: paste a path in the Selection field at the bottom.",
+                      style="CardHint.TLabel").grid(row=4, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+        ttk.Label(locations, text="Workspace Root", style="CardTitle.TLabel").grid(row=1, column=0, sticky="w", padx=(0, 14), pady=(10, 0))
+        ttk.Label(locations, textvariable=self.workspace_root_display, style="CardPath.TLabel").grid(row=1, column=1, sticky="ew", pady=(10, 0))
+        workspace_actions = ttk.Frame(locations, style="CardBody.TFrame")
+        workspace_actions.grid(row=1, column=2, sticky="e", padx=(12, 0), pady=(10, 0))
+        self.choose_workspace_btn = ttk.Button(workspace_actions, text="Choose Workspace Root", command=self.choose_workspace_root)
+        self.choose_workspace_btn.pack(side="left")
+        self.default_workspace_btn = ttk.Button(workspace_actions, text="Use Default", command=self.use_default_workspace_root)
         self.default_workspace_btn.pack(side="left", padx=(8, 0))
-        ttk.Label(workspace_row, textvariable=self.workspace_root_display, style="Path.TLabel").pack(
-            side="left", padx=10, fill="x", expand=True
-        )
+        ttk.Label(locations, textvariable=self.workspace_mode_var, style="CardHint.TLabel").grid(row=2, column=1, columnspan=2, sticky="w", pady=(5, 0))
+        ttk.Label(
+            locations,
+            text="Workspace: backups, temporary Work files, and Builds (the default JSON folder). JSON files can also be chosen elsewhere.",
+            style="CardHint.TLabel",
+        ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
-        ttk.Label(self, textvariable=self.workspace_mode_var, style="Hint.TLabel").pack(fill="x", pady=(4, 0))
-
-        platform_row = ttk.Frame(self)
-        platform_row.pack(fill="x", pady=(10, 0))
-        ttk.Label(platform_row, text="Platform:").pack(side="left")
+        selection = ttk.Frame(self, style="Card.TFrame", padding=14)
+        selection.pack(fill="x", pady=(10, 0))
+        selection.columnconfigure(3, weight=1)
+        ttk.Label(selection, text="Platform", style="CardTitle.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 10))
         self.platform_combo = ttk.Combobox(
-            platform_row,
+            selection,
             textvariable=self.platform_choice,
             state="readonly",
             width=16,
             values=PLATFORM_LABELS
         )
-        self.platform_combo.pack(side="left", padx=(8, 0))
+        self.platform_combo.grid(row=0, column=1, sticky="w")
+        ttk.Label(selection, text="Slot", style="CardTitle.TLabel").grid(row=0, column=2, sticky="w", padx=(18, 10))
+        self.slot_combo = ttk.Combobox(selection, textvariable=self.slot_label_var, state="readonly", width=22)
+        self.slot_combo.grid(row=0, column=3, sticky="ew")
+        self.slot_combo.bind("<<ComboboxSelected>>", self.on_slot_changed)
+        self.convert_btn = ttk.Button(selection, text="Convert + Load Corvettes", command=self.convert_and_load)
+        self.convert_btn.grid(row=0, column=4, sticky="e", padx=(18, 0))
         ttk.Label(
-            platform_row,
+            selection,
             text="Use Auto-detect for normal saves. Pick one manually if detection is unclear or you switch formats.",
-            style="Hint.TLabel"
-        ).pack(side="left", padx=12)
-
-        mid = ttk.Frame(self)
-        mid.pack(fill="x", pady=(10, 0))
-
-        # Left: Slot
-        left = ttk.Frame(mid)
-        left.pack(side="left", fill="x", expand=True)
-
-        ttk.Label(left, text="Slot:").pack(side="left")
-        self.slot_combo = ttk.Combobox(left, textvariable=self.slot_label_var, state="readonly", width=22)
-        self.slot_combo.pack(side="left", padx=8, fill="x", expand=True)
-        self.slot_combo.bind("<<ComboboxSelected>>", self.on_slot_changed)  # if you have this handler
-
-        # Right: Corvette
-        right = ttk.Frame(mid)
-        right.pack(side="left", fill="x", expand=True, padx=(12, 0))
-
-        ttk.Label(right, text="Corvette:").pack(side="left")
-        self.ship_combo = ttk.Combobox(right, textvariable=self.ship_label_var, state="readonly", width=60)
-        self.ship_combo.pack(side="left", padx=8, fill="x", expand=True)
+            style="CardHint.TLabel"
+        ).grid(row=1, column=0, columnspan=5, sticky="w", pady=(7, 0))
+        ttk.Label(selection, text="Corvette", style="CardTitle.TLabel").grid(row=2, column=0, sticky="w", padx=(0, 10), pady=(12, 0))
+        self.ship_combo = ttk.Combobox(selection, textvariable=self.ship_label_var, state="readonly", width=40)
+        self.ship_combo.grid(row=2, column=1, columnspan=4, sticky="ew", pady=(12, 0))
         self.ship_combo.bind("<<ComboboxSelected>>", self.on_ship_selected)
+
+        actions = ttk.Frame(self)
+        actions.pack(fill="x", pady=(12, 0))
+        self.status_var = tk.StringVar(value="Ready.")
+        ttk.Label(actions, textvariable=self.status_var, style="Hint.TLabel").pack(side="left", fill="x", expand=True)
+        self.export_btn = ttk.Button(actions, text="Export Build to JSON", command=self.export_selected, state="disabled", style="Accent.TButton")
+        self.export_btn.pack(side="right")
 
         details_bar = ttk.Frame(self)
         details_bar.pack(fill="x", pady=(10, 0))
@@ -1672,10 +2220,11 @@ class ExportTab(ttk.Frame):
             self.status_var.set(status)
 
         self.choose_folder_btn.config(state="disabled" if busy else "normal")
+        self.find_local_btn.config(state="disabled" if busy else "normal")
         self.choose_workspace_btn.config(state="disabled" if busy else "normal")
         self.default_workspace_btn.config(state="disabled" if busy else "normal")
         self.convert_btn.config(state="disabled" if busy else "normal")
-        self.platform_combo.config(state="disabled" if busy else "readonly")
+        self.platform_combo.config(state="disabled" if busy or microsoft_container_type(self.save_folder.get()) else "readonly")
         self.slot_combo.config(state="disabled" if busy else "readonly")
         self.ship_combo.config(state="disabled" if busy else "readonly")
 
@@ -1705,6 +2254,7 @@ class ExportTab(ttk.Frame):
         self.ship_names_only = []
         self.ship_seeds = []
         self.last_loaded_root = None
+        self._microsoft_snapshot = None
         self.active_seed = ""
         self.platform_format = ""
         self.json_path.set("")
@@ -1750,6 +2300,8 @@ class ExportTab(ttk.Frame):
 
         if self.root_app.get_workspace_root_override():
             self.workspace_mode_var.set("Custom workspace root is active for both tabs.")
+        elif current_save and microsoft_container_type(current_save):
+            self.workspace_mode_var.set("Default Microsoft workspace is stored with app settings, outside the save folder.")
         else:
             self.workspace_mode_var.set("Default workspace root lives next to the selected save folder.")
 
@@ -1791,7 +2343,9 @@ class ExportTab(ttk.Frame):
             )
 
     def _populate_slots(self, folder: str):
-        self._slots = list_save_slots(folder)
+        is_microsoft = bool(microsoft_container_type(folder))
+        self._slots = (microsoft_backend.list_slots(microsoft_backend.resolve_pair(folder))
+                       if is_microsoft else list_save_slots(folder))
         labels = [slot_display_label(s) for s in self._slots]
         self.slot_combo["values"] = labels
         if labels:
@@ -1802,11 +2356,28 @@ class ExportTab(ttk.Frame):
             self._selected_slot = None
             self.slot_label_var.set("")
             self.slot_combo["values"] = []
+        if not is_microsoft:
+            self._slot_metadata_loader.request(folder, self._slots)
 
     def choose_folder(self):
         folder = filedialog.askdirectory(title="Select your NMS SAVE folder to EXPORT from")
-        if folder:
+        self.set_save_folder(folder)
+
+    def find_local_folder(self):
+        self.set_save_folder(choose_local_save_folder(self))
+
+    def set_save_folder(self, folder):
+        if folder and not self._busy:
+            if reject_native_microsoft_folder(self, folder):
+                return
+            was_microsoft = bool(microsoft_container_type(self.save_folder.get()))
+            is_microsoft = bool(microsoft_container_type(folder))
             self.save_folder.set(folder)
+            if is_microsoft:
+                self.platform_choice.set("Microsoft")
+            elif was_microsoft:
+                self.platform_choice.set("Auto-detect")
+            self.platform_combo.config(state="disabled" if is_microsoft else "readonly")
             self.save_folder_display.set(short_display_path(folder))
             d = ensure_tool_dirs_for_save(folder, self.root_app.get_workspace_root_override())
             self._set_workspace_from_dict(d)
@@ -1851,7 +2422,7 @@ class ExportTab(ttk.Frame):
                 "libNOM missing",
                 "libNOM CLI not found.\n\n"
                 f"Expected:\n{LIBNOM_EXE}\n\n"
-                "Fix: put libNOM.io.cli.exe inside the app's libNOM folder.",
+                "Restore the converter for your operating system to this location.",
                 parent=self
             )
             return
@@ -1876,21 +2447,25 @@ class ExportTab(ttk.Frame):
 
         slot_num = int(self._selected_slot["slot"])
         restore_file = self._selected_restore_file()
+        is_microsoft = bool(microsoft_container_type(folder))
 
         self._set_busy(True, f"Converting Slot {slot_num} ({restore_file}) to JSON…")
 
         def worker():
             try:
-                platform_format = resolve_platform_format(folder, restore_file, self.platform_choice.get())
+                platform_format = "Microsoft" if is_microsoft else resolve_platform_format(folder, restore_file, self.platform_choice.get())
                 self.after(0, lambda: self.status_var.set(
                     f"Detected: {platform_format} — Converting Slot {slot_num}…"
                 ))
 
-                out_json = run_convert_savehg_to_json(folder, restore_file, self.export_work_dir, self.save_id, slot_num)
-
-                self.after(0, lambda: self.status_var.set("Loading JSON…"))
-                with open(out_json, "r", encoding="utf-8") as f:
-                    data = json.load(f)
+                microsoft_snapshot = None
+                if is_microsoft:
+                    out_json, data, microsoft_snapshot = load_microsoft_restore(folder, slot_num, self.export_work_dir, self.save_id)
+                else:
+                    out_json = run_convert_savehg_to_json(folder, restore_file, self.export_work_dir, self.save_id, slot_num)
+                    self.after(0, lambda: self.status_var.set("Loading JSON…"))
+                    with open(out_json, "r", encoding="utf-8") as f:
+                        data = json.load(f)
 
                 self.after(0, lambda: self.status_var.set("Scanning corvettes…"))
                 ship_bases = find_player_ship_bases(data)
@@ -1917,7 +2492,7 @@ class ExportTab(ttk.Frame):
 
                     obj_count = len(get_base_objects(b))
                     is_active, _active_i, _base_ship_i, _active_seed = base_matches_active_ship(data, b, seed)
-                    active_tag = " [ACTIVE]" if is_active else ""
+                    active_tag = " [ACTIVE]" if is_active is True else " [ACTIVE STATUS UNKNOWN]" if is_active is None else ""
 
                     labels.append(f"{i+1}. {nm}{active_tag}  (Objects: {obj_count})")
                     names_only.append(nm)
@@ -1928,6 +2503,7 @@ class ExportTab(ttk.Frame):
                     self.json_path.set(out_json)
                     self.json_path_display.set(short_display_path(out_json))
                     self.last_loaded_root = data
+                    self._microsoft_snapshot = microsoft_snapshot
                     self.active_seed = active_seed
 
                     self.ship_bases = ship_bases
@@ -1946,7 +2522,7 @@ class ExportTab(ttk.Frame):
                 self.after(0, on_success)
 
             except subprocess.CalledProcessError as e:
-                def on_fail():
+                def on_fail(e=e):
                     stdout = (getattr(e, "stdout", "") or "").strip()
                     stderr = (getattr(e, "stderr", "") or "").strip()
                     details = "\n\n".join([t for t in (stdout, stderr) if t]) or str(e)
@@ -1955,7 +2531,7 @@ class ExportTab(ttk.Frame):
                 self.after(0, on_fail)
 
             except Exception as e:
-                def on_fail2():
+                def on_fail2(e=e):
                     messagebox.showerror("Error", str(e), parent=self)
                     self._set_busy(False, "Ready.")
                 self.after(0, on_fail2)
@@ -1974,11 +2550,11 @@ class ExportTab(ttk.Frame):
 
     def _block_if_active_selected(self, action_name: str) -> bool:
         if not isinstance(self.last_loaded_root, dict):
-            return True
+            return False
 
         sel_i = self.ship_combo.current()
         if sel_i < 0 or sel_i >= len(self.ship_bases):
-            return True
+            return False
 
         selected_base = self.ship_bases[sel_i]
         sel_seed = (self.ship_seeds[sel_i] or "").lower() if 0 <= sel_i < len(self.ship_seeds) else ""
@@ -1993,16 +2569,10 @@ class ExportTab(ttk.Frame):
             print("Active seed:", active_seed)
             print("Selected seed:", sel_seed)
 
-        if active_i is None and not active_seed:
-            ok = messagebox.askokcancel(
-                "Can't verify active ship",
-                f"I couldn't determine which Corvette is active from this converted save JSON.\n\n"
-                f"Make sure the Corvette you're about to {action_name.lower()} is NOT active.\n\nContinue?",
-                parent=self
-            )
-            return ok
+        if is_active is None:
+            return confirm_unverified_corvette(self, action_name)
 
-        if is_active:
+        if is_active is True:
             label = self.ship_names_only[sel_i] if sel_i < len(self.ship_names_only) else "Selected Corvette"
             messagebox.showwarning(
                 "Active ship detected",
@@ -2092,6 +2662,7 @@ class ImportTab(ttk.Frame):
         self.ship_names_only = []
         self.ship_seeds = []
         self.last_loaded_root = None
+        self._microsoft_snapshot = None
         self.active_seed = ""
         self.platform_format = ""
 
@@ -2103,80 +2674,88 @@ class ImportTab(ttk.Frame):
         self.import_work_dir = ""
         self.save_id = ""
 
-        top = ttk.Frame(self)
-        top.pack(fill="x")
-
         self._busy = False
-
-        self.choose_folder_btn = ttk.Button(top, text="Choose TARGET Save Folder (Import)", command=self.choose_folder)
-        self.choose_folder_btn.pack(side="left")
-        ttk.Label(top, textvariable=self.save_folder_display, style="Path.TLabel").pack(side="left", padx=10, fill="x", expand=True)
-
-        self.convert_btn = ttk.Button(top, text="Convert + Load Corvettes", command=self.convert_and_load)
-        self.convert_btn.pack(side="left", padx=10)
-
-        self.import_btn = ttk.Button(top, text="Import Build (Replace)", command=self.import_into_selected, state="disabled", style="Accent.TButton")
-        self.import_btn.pack(side="left", padx=10)
-
-        self.status_var = tk.StringVar(value="Ready.")
-        ttk.Label(top, textvariable=self.status_var).pack(side="right")
-
+        self._slot_metadata_loader = SlotMetadataLoader(self)
         ttk.Label(
             self,
-            text="Choose the target save folder, close the game, then load the slot you want to overwrite.",
+            text="Import: Apply a Corvette build from a JSON file to a game save.",
+            style="Heading.TLabel",
+        ).pack(fill="x", pady=(2, 0))
+        ttk.Label(
+            self,
+            text="Convert + Load reads the selected slot's restore point. Choose the JSON when you click Import.",
             style="Hint.TLabel"
-        ).pack(fill="x", pady=(8, 0))
+        ).pack(fill="x", pady=(4, 0))
 
-        workspace_row = ttk.Frame(self)
-        workspace_row.pack(fill="x", pady=(10, 0))
-        ttk.Label(workspace_row, text="Workspace Root:").pack(side="left")
-        self.choose_workspace_btn = ttk.Button(workspace_row, text="Choose Workspace Root", command=self.choose_workspace_root)
-        self.choose_workspace_btn.pack(side="left", padx=(8, 0))
-        self.default_workspace_btn = ttk.Button(workspace_row, text="Use Default", command=self.use_default_workspace_root)
+        locations = ttk.Frame(self, style="Card.TFrame", padding=14)
+        locations.pack(fill="x", pady=(14, 0))
+        locations.columnconfigure(1, weight=1)
+        ttk.Label(locations, text="Target save folder", style="CardTitle.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 14))
+        ttk.Label(locations, textvariable=self.save_folder_display, style="CardPath.TLabel").grid(row=0, column=1, sticky="ew")
+        folder_actions = ttk.Frame(locations, style="CardBody.TFrame")
+        folder_actions.grid(row=0, column=2, sticky="e", padx=(12, 0))
+        self.find_local_btn = ttk.Button(folder_actions, text="Find Local Saves", command=self.find_local_folder)
+        self.find_local_btn.pack(side="left", padx=(0, 8))
+        self.choose_folder_btn = ttk.Button(folder_actions, text="Choose Target Save Folder", command=self.choose_folder)
+        self.choose_folder_btn.pack(side="left")
+        if sys.platform.startswith("linux"):
+            ttk.Label(locations, text="Folder chooser: paste a path in the Selection field at the bottom.",
+                      style="CardHint.TLabel").grid(row=4, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+        ttk.Label(locations, text="Workspace Root", style="CardTitle.TLabel").grid(row=1, column=0, sticky="w", padx=(0, 14), pady=(10, 0))
+        ttk.Label(locations, textvariable=self.workspace_root_display, style="CardPath.TLabel").grid(row=1, column=1, sticky="ew", pady=(10, 0))
+        workspace_actions = ttk.Frame(locations, style="CardBody.TFrame")
+        workspace_actions.grid(row=1, column=2, sticky="e", padx=(12, 0), pady=(10, 0))
+        self.choose_workspace_btn = ttk.Button(workspace_actions, text="Choose Workspace Root", command=self.choose_workspace_root)
+        self.choose_workspace_btn.pack(side="left")
+        self.default_workspace_btn = ttk.Button(workspace_actions, text="Use Default", command=self.use_default_workspace_root)
         self.default_workspace_btn.pack(side="left", padx=(8, 0))
-        ttk.Label(workspace_row, textvariable=self.workspace_root_display, style="Path.TLabel").pack(
-            side="left", padx=10, fill="x", expand=True
-        )
+        ttk.Label(locations, textvariable=self.workspace_mode_var, style="CardHint.TLabel").grid(row=2, column=1, columnspan=2, sticky="w", pady=(5, 0))
+        ttk.Label(
+            locations,
+            text="Workspace: backups, temporary Work files, and Builds (the default JSON folder). JSON files can also be chosen elsewhere.",
+            style="CardHint.TLabel",
+        ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
-        ttk.Label(self, textvariable=self.workspace_mode_var, style="Hint.TLabel").pack(fill="x", pady=(4, 0))
-
-        platform_row = ttk.Frame(self)
-        platform_row.pack(fill="x", pady=(10, 0))
-        ttk.Label(platform_row, text="Platform:").pack(side="left")
+        selection = ttk.Frame(self, style="Card.TFrame", padding=14)
+        selection.pack(fill="x", pady=(10, 0))
+        selection.columnconfigure(3, weight=1)
+        ttk.Label(selection, text="Platform", style="CardTitle.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 10))
         self.platform_combo = ttk.Combobox(
-            platform_row,
+            selection,
             textvariable=self.platform_choice,
             state="readonly",
             width=16,
             values=PLATFORM_LABELS
         )
-        self.platform_combo.pack(side="left", padx=(8, 0))
-        ttk.Label(
-            platform_row,
-            text="Use Auto-detect for normal saves. Pick one manually if detection is unclear or you switch formats.",
-            style="Hint.TLabel"
-        ).pack(side="left", padx=12)
-
-        mid = ttk.Frame(self)
-        mid.pack(fill="x", pady=(10, 0))
-
-        # Left: Slot
-        left = ttk.Frame(mid)
-        left.pack(side="left", fill="x", expand=True)
-
-        ttk.Label(left, text="Slot:").pack(side="left")
-        self.slot_combo = ttk.Combobox(left, textvariable=self.slot_label_var, state="readonly", width=22)
-        self.slot_combo.pack(side="left", padx=8, fill="x", expand=True)
+        self.platform_combo.grid(row=0, column=1, sticky="w")
+        ttk.Label(selection, text="Slot", style="CardTitle.TLabel").grid(row=0, column=2, sticky="w", padx=(18, 10))
+        self.slot_combo = ttk.Combobox(selection, textvariable=self.slot_label_var, state="readonly", width=22)
+        self.slot_combo.grid(row=0, column=3, sticky="ew")
         self.slot_combo.bind("<<ComboboxSelected>>", self.on_slot_changed)
-
-        # Right: Corvette
-        right = ttk.Frame(mid)
-        right.pack(side="left", fill="x", expand=True, padx=(12, 0))
-
-        ttk.Label(right, text="Target Corvette:").pack(side="left")
-        self.ship_combo = ttk.Combobox(right, textvariable=self.ship_label_var, state="readonly", width=60)
-        self.ship_combo.pack(side="left", padx=8, fill="x", expand=True)
+        self.convert_btn = ttk.Button(selection, text="Convert + Load Corvettes", command=self.convert_and_load)
+        self.convert_btn.grid(row=0, column=4, sticky="e", padx=(18, 0))
+        ttk.Label(
+            selection,
+            text="Use Auto-detect for normal saves. Pick one manually if detection is unclear or you switch formats.",
+            style="CardHint.TLabel"
+        ).grid(row=1, column=0, columnspan=5, sticky="w", pady=(7, 0))
+        ttk.Label(selection, text="Target Corvette", style="CardTitle.TLabel").grid(row=2, column=0, sticky="w", padx=(0, 10), pady=(12, 0))
+        self.ship_combo = ttk.Combobox(selection, textvariable=self.ship_label_var, state="readonly", width=40)
+        self.ship_combo.grid(row=2, column=1, columnspan=4, sticky="ew", pady=(12, 0))
         self.ship_combo.bind("<<ComboboxSelected>>", self.on_ship_selected)
+        ttk.Label(
+            selection,
+            text="The target save must already contain a Corvette. Its existing build will be replaced; no ship is created.",
+            style="Warning.TLabel",
+        ).grid(row=3, column=0, columnspan=5, sticky="w", pady=(10, 0))
+
+        actions = ttk.Frame(self)
+        actions.pack(fill="x", pady=(12, 0))
+        self.status_var = tk.StringVar(value="Ready.")
+        ttk.Label(actions, textvariable=self.status_var, style="Hint.TLabel").pack(side="left", fill="x", expand=True)
+        self.import_btn = ttk.Button(actions, text="Import JSON (Replace Build)", command=self.import_into_selected, state="disabled", style="Accent.TButton")
+        self.import_btn.pack(side="right")
 
         details_bar = ttk.Frame(self)
         details_bar.pack(fill="x", pady=(10, 0))
@@ -2214,10 +2793,11 @@ class ImportTab(ttk.Frame):
             self.status_var.set(status)
 
         self.choose_folder_btn.config(state="disabled" if busy else "normal")
+        self.find_local_btn.config(state="disabled" if busy else "normal")
         self.choose_workspace_btn.config(state="disabled" if busy else "normal")
         self.default_workspace_btn.config(state="disabled" if busy else "normal")
         self.convert_btn.config(state="disabled" if busy else "normal")
-        self.platform_combo.config(state="disabled" if busy else "readonly")
+        self.platform_combo.config(state="disabled" if busy or microsoft_container_type(self.save_folder.get()) else "readonly")
         self.slot_combo.config(state="disabled" if busy else "readonly")
         self.ship_combo.config(state="disabled" if busy else "readonly")
 
@@ -2250,6 +2830,7 @@ class ImportTab(ttk.Frame):
         self.ship_names_only = []
         self.ship_seeds = []
         self.last_loaded_root = None
+        self._microsoft_snapshot = None
         self.active_seed = ""
         self.platform_format = ""
         self.json_path.set("")
@@ -2295,6 +2876,8 @@ class ImportTab(ttk.Frame):
 
         if self.root_app.get_workspace_root_override():
             self.workspace_mode_var.set("Custom workspace root is active for both tabs.")
+        elif current_save and microsoft_container_type(current_save):
+            self.workspace_mode_var.set("Default Microsoft workspace is stored with app settings, outside the save folder.")
         else:
             self.workspace_mode_var.set("Default workspace root lives next to the selected save folder.")
 
@@ -2336,7 +2919,9 @@ class ImportTab(ttk.Frame):
             )
 
     def _populate_slots(self, folder: str):
-        self._slots = list_save_slots(folder)
+        is_microsoft = bool(microsoft_container_type(folder))
+        self._slots = (microsoft_backend.list_slots(microsoft_backend.resolve_pair(folder))
+                       if is_microsoft else list_save_slots(folder))
         labels = [slot_display_label(s) for s in self._slots]
         self.slot_combo["values"] = labels
         if labels:
@@ -2347,11 +2932,28 @@ class ImportTab(ttk.Frame):
             self._selected_slot = None
             self.slot_label_var.set("")
             self.slot_combo["values"] = []
+        if not is_microsoft:
+            self._slot_metadata_loader.request(folder, self._slots)
 
     def choose_folder(self):
         folder = filedialog.askdirectory(title="Select your TARGET NMS save folder to IMPORT into")
-        if folder:
+        self.set_save_folder(folder)
+
+    def find_local_folder(self):
+        self.set_save_folder(choose_local_save_folder(self))
+
+    def set_save_folder(self, folder):
+        if folder and not self._busy:
+            if reject_native_microsoft_folder(self, folder):
+                return
+            was_microsoft = bool(microsoft_container_type(self.save_folder.get()))
+            is_microsoft = bool(microsoft_container_type(folder))
             self.save_folder.set(folder)
+            if is_microsoft:
+                self.platform_choice.set("Microsoft")
+            elif was_microsoft:
+                self.platform_choice.set("Auto-detect")
+            self.platform_combo.config(state="disabled" if is_microsoft else "readonly")
             self.save_folder_display.set(short_display_path(folder))
             d = ensure_tool_dirs_for_save(folder, self.root_app.get_workspace_root_override())
             self._set_workspace_from_dict(d)
@@ -2395,7 +2997,7 @@ class ImportTab(ttk.Frame):
                 "libNOM missing",
                 "libNOM CLI not found.\n\n"
                 f"Expected:\n{LIBNOM_EXE}\n\n"
-                "Fix: put libNOM.io.cli.exe inside the app's libNOM folder.",
+                "Restore the converter for your operating system to this location.",
                 parent=self
             )
             return
@@ -2420,21 +3022,25 @@ class ImportTab(ttk.Frame):
 
         slot_num = int(self._selected_slot["slot"])
         restore_file = self._selected_restore_file()
+        is_microsoft = bool(microsoft_container_type(folder))
 
         self._set_busy(True, f"Converting Slot {slot_num} ({restore_file}) to JSON…")
 
         def worker():
             try:
-                platform_format = resolve_platform_format(folder, restore_file, self.platform_choice.get())
+                platform_format = "Microsoft" if is_microsoft else resolve_platform_format(folder, restore_file, self.platform_choice.get())
                 self.after(0, lambda: self.status_var.set(
                     f"Detected: {platform_format} — Converting Slot {slot_num}…"
                 ))
 
-                out_json = run_convert_savehg_to_json(folder, restore_file, self.import_work_dir, self.save_id, slot_num)
-
-                self.after(0, lambda: self.status_var.set("Loading JSON…"))
-                with open(out_json, "r", encoding="utf-8") as f:
-                    data = json.load(f)
+                microsoft_snapshot = None
+                if is_microsoft:
+                    out_json, data, microsoft_snapshot = load_microsoft_restore(folder, slot_num, self.import_work_dir, self.save_id)
+                else:
+                    out_json = run_convert_savehg_to_json(folder, restore_file, self.import_work_dir, self.save_id, slot_num)
+                    self.after(0, lambda: self.status_var.set("Loading JSON…"))
+                    with open(out_json, "r", encoding="utf-8") as f:
+                        data = json.load(f)
 
                 self.after(0, lambda: self.status_var.set("Scanning corvettes…"))
                 ship_bases = find_player_ship_bases(data)
@@ -2461,7 +3067,7 @@ class ImportTab(ttk.Frame):
 
                     obj_count = len(get_base_objects(b))
                     is_active, _active_i, _base_ship_i, _active_seed = base_matches_active_ship(data, b, seed)
-                    active_tag = " [ACTIVE]" if is_active else ""
+                    active_tag = " [ACTIVE]" if is_active is True else " [ACTIVE STATUS UNKNOWN]" if is_active is None else ""
 
                     labels.append(f"{i+1}. {nm}{active_tag}  (Objects: {obj_count})")
                     names_only.append(nm)
@@ -2472,6 +3078,7 @@ class ImportTab(ttk.Frame):
                     self.json_path.set(out_json)
                     self.json_path_display.set(short_display_path(out_json))
                     self.last_loaded_root = data
+                    self._microsoft_snapshot = microsoft_snapshot
                     self.active_seed = active_seed
 
                     self.ship_bases = ship_bases
@@ -2490,7 +3097,7 @@ class ImportTab(ttk.Frame):
                 self.after(0, on_success)
 
             except subprocess.CalledProcessError as e:
-                def on_fail():
+                def on_fail(e=e):
                     stdout = (getattr(e, "stdout", "") or "").strip()
                     stderr = (getattr(e, "stderr", "") or "").strip()
                     details = "\n\n".join([t for t in (stdout, stderr) if t]) or str(e)
@@ -2499,7 +3106,7 @@ class ImportTab(ttk.Frame):
                 self.after(0, on_fail)
 
             except Exception as e:
-                def on_fail2():
+                def on_fail2(e=e):
                     messagebox.showerror("Error", str(e), parent=self)
                     self._set_busy(False, "Ready.")
                 self.after(0, on_fail2)
@@ -2518,11 +3125,11 @@ class ImportTab(ttk.Frame):
 
     def _block_if_active_selected(self, action_name: str) -> bool:
         if not isinstance(self.last_loaded_root, dict):
-            return True
+            return False
 
         sel_i = self.ship_combo.current()
         if sel_i < 0 or sel_i >= len(self.ship_bases):
-            return True
+            return False
 
         selected_base = self.ship_bases[sel_i]
         sel_seed = (self.ship_seeds[sel_i] or "").lower() if 0 <= sel_i < len(self.ship_seeds) else ""
@@ -2537,16 +3144,10 @@ class ImportTab(ttk.Frame):
             print("Active seed:", active_seed)
             print("Selected seed:", sel_seed)
 
-        if active_i is None and not active_seed:
-            ok = messagebox.askokcancel(
-                "Can't verify active ship",
-                f"I couldn't determine which Corvette is active from this converted save JSON.\n\n"
-                f"Make sure the Corvette you're about to {action_name.lower()} is NOT active.\n\nContinue?",
-                parent=self
-            )
-            return ok
+        if is_active is None:
+            return confirm_unverified_corvette(self, action_name)
 
-        if is_active:
+        if is_active is True:
             label = self.ship_names_only[sel_i] if sel_i < len(self.ship_names_only) else "Selected Corvette"
             messagebox.showwarning(
                 "Active ship detected",
@@ -2558,6 +3159,85 @@ class ImportTab(ttk.Frame):
             return False
 
         return True
+
+    def _import_microsoft(self, folder, slot_num, selected_index, imported_objects):
+        if not self._selected_slot.get("both"):
+            messagebox.showerror("Incomplete Microsoft slot", "Both the autosave and restore point are required.", parent=self)
+            return
+        if not isinstance(self._microsoft_snapshot, dict):
+            messagebox.showerror("Save not loaded", "Load the Microsoft restore point again before importing.", parent=self)
+            return
+        if not resolve_pending_microsoft_transactions(self):
+            return
+        try:
+            pair = microsoft_backend.resolve_pair(folder)
+            all_bases = deep_get(self.last_loaded_root, ["BaseContext", "PlayerStateData", "PersistentPlayerBases"])
+            selected = self.ship_bases[selected_index]
+            physical_index = next(i for i, base in enumerate(all_bases) if base is selected)
+            modified = copy.deepcopy(self.last_loaded_root)
+            target = deep_get(modified, ["BaseContext", "PlayerStateData", "PersistentPlayerBases"])[physical_index]
+            parent, key = get_base_objects_ref(target)
+            if parent is not target or key != "Objects":
+                raise RuntimeError("The selected Microsoft Corvette does not have a direct Objects array.")
+            parent[key] = copy.deepcopy(imported_objects)
+        except Exception as error:
+            messagebox.showerror("Microsoft import failed", str(error), parent=self)
+            return
+
+        expected = dict(self._microsoft_snapshot)
+        staging_parent = self.import_work_dir
+        backups_root = self.backups_dir
+        self._set_busy(True, "Preparing Microsoft save and backup…")
+        self.root_app._critical_microsoft_write = True
+
+        def worker():
+            stage = None
+            backup = None
+            cleanup_error = ""
+            try:
+                require_game_stopped()
+                backup = microsoft_safety.verified_backup(pair.root, backups_root, pair.subtrees)
+                stage, prepared, target = microsoft_backend.prepare_import(
+                    pair, slot_num, modified, physical_index, microsoft_helper(), staging_parent, expected)
+                require_game_stopped()
+                changes = sorted(path for path in set(expected) | set(target)
+                                 if expected.get(path) != target.get(path))
+                index_path = f"wgs/{pair.account}/containers.index"
+                microsoft_safety.apply_prepared(pair.root, prepared, backup, changes, index_path,
+                                                 require_game_stopped, MICROSOFT_REGISTRY, target)
+                try:
+                    microsoft_backend.discard_stage(stage, staging_parent)
+                except Exception as error:
+                    cleanup_error = f"\n\nTemporary staging files remain at: {stage}\n{error}"
+
+                def on_success():
+                    self.root_app._critical_microsoft_write = False
+                    self._clear_loaded_state()
+                    self._set_busy(False, "Ready.")
+                    messagebox.showinfo(
+                        "Microsoft import complete",
+                        "The build was imported into the restore-point state and written to both saves.\n\n"
+                        f"Verified backup: {backup}\n\n"
+                        "Launch the game, check the Corvette, and let Xbox synchronization finish. "
+                        "Cloud sync is experimental; do not choose a conflict option without checking it." + cleanup_error,
+                        parent=self)
+                self.after(0, on_success)
+            except Exception as error:
+                if stage is not None:
+                    try:
+                        microsoft_backend.discard_stage(stage, staging_parent)
+                    except Exception:
+                        pass
+                detail = str(error)
+                backup_detail = f"\n\nBackup: {backup}" if backup else ""
+
+                def on_failure(detail=detail, backup_detail=backup_detail):
+                    self.root_app._critical_microsoft_write = False
+                    self._set_busy(False, "Ready.")
+                    messagebox.showerror("Microsoft import failed", detail + backup_detail, parent=self)
+                self.after(0, on_failure)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def import_into_selected(self):
         if self._busy:
@@ -2572,7 +3252,7 @@ class ImportTab(ttk.Frame):
                 "libNOM missing",
                 "libNOM CLI not found.\n\n"
                 f"Expected:\n{LIBNOM_EXE}\n\n"
-                "Fix: put libNOM.io.cli.exe inside the app's libNOM folder.",
+                "Restore the converter for your operating system to this location.",
                 parent=self
             )
             return
@@ -2593,11 +3273,12 @@ class ImportTab(ttk.Frame):
         if not self._block_if_active_selected("Import"):
             return
 
-        if is_nms_running():
+        try:
+            require_game_stopped()
+        except RuntimeError as error:
             messagebox.showwarning(
-                "Game is running",
-                "No Man’s Sky appears to be running.\n\n"
-                "Close the game before importing to avoid corrupt/partial data.",
+                "Game safety check",
+                str(error),
                 parent=self
             )
             return
@@ -2629,12 +3310,16 @@ class ImportTab(ttk.Frame):
         slot_num = int(self._selected_slot["slot"])
         auto_file = self._selected_auto_file()
         restore_file = self._selected_restore_file()
+        is_microsoft = bool(microsoft_container_type(folder))
 
         summary_lines = [
             "This will REPLACE the entire build on the selected Corvette.",
+            "The loaded restore-point state will overwrite both the restore point and autosave.",
+            "Progress only present in the autosave may be lost.",
             "",
             f"Target Slot: {slot_num}",
-            f"Will write: {auto_file} + {restore_file} (and mf_*.hg pairs)",
+            (f"Will write: {auto_file} + {restore_file} and Microsoft sync metadata" if is_microsoft
+             else f"Will write: {auto_file} + {restore_file} (and mf_*.hg pairs)"),
             "",
             f"Target Corvette: {target_name}",
             f"Imported objects: {len(imported_objects)}",
@@ -2648,6 +3333,11 @@ class ImportTab(ttk.Frame):
         elif compat_mode == "Objects-wrapper":
             summary_lines.append("Build source: Compatibility input (wrapper with 'Objects')")
 
+        if is_microsoft:
+            summary_lines += ["", "Microsoft cloud synchronization is experimental.",
+                              "Ensure the game is closed and the previous Xbox sync has finished.",
+                              "A cloud conflict may still occur."]
+
         summary_lines += [
             "",
             "IMPORTANT:",
@@ -2658,6 +3348,10 @@ class ImportTab(ttk.Frame):
         ]
 
         if not messagebox.askokcancel("Import (Replace)", "\n".join(summary_lines), parent=self):
+            return
+
+        if is_microsoft:
+            self._import_microsoft(folder, slot_num, idx, imported_objects)
             return
 
         try:
@@ -2693,14 +3387,10 @@ class ImportTab(ttk.Frame):
                 with open(tmp_json, "w", encoding="utf-8") as f:
                     json.dump(root_to_write, f, ensure_ascii=False)
 
+                require_game_stopped()
                 # Write BOTH files of the selected slot + their mf_ counterparts
                 convert_json_to_savehg(platform_format, tmp_json, save_folder, work_dir, restore_file)
                 convert_json_to_savehg(platform_format, tmp_json, save_folder, work_dir, auto_file)
-
-                try:
-                    os.remove(tmp_json)
-                except Exception:
-                    pass
 
                 def on_success():
                     self._set_busy(False, "Ready.")
@@ -2718,10 +3408,10 @@ class ImportTab(ttk.Frame):
                 self.after(0, on_success)
 
             except subprocess.CalledProcessError as e:
-                def on_fail_proc():
-                    stdout = (getattr(e, "stdout", "") or "").strip()
-                    stderr = (getattr(e, "stderr", "") or "").strip()
-                    details = "\n\n".join([t for t in (stdout, stderr) if t]) or str(e)
+                def on_fail_proc(error=e):
+                    stdout = (getattr(error, "stdout", "") or "").strip()
+                    stderr = (getattr(error, "stderr", "") or "").strip()
+                    details = "\n\n".join([t for t in (stdout, stderr) if t]) or str(error)
 
                     self._set_busy(False, "Ready.")
                     messagebox.showerror(
@@ -2735,16 +3425,21 @@ class ImportTab(ttk.Frame):
                 self.after(0, on_fail_proc)
 
             except Exception as e:
-                def on_fail():
+                def on_fail(error=e):
                     self._set_busy(False, "Ready.")
                     messagebox.showerror(
                         "Write failed",
                         "Writing back to the save file(s) failed.\n\n"
-                        f"Error: {e}\n\n"
+                        f"Error: {error}\n\n"
                         f"Your backup is here:\n{backup_dir}",
                         parent=self
                     )
                 self.after(0, on_fail)
+            finally:
+                try:
+                    os.remove(tmp_json)
+                except OSError:
+                    pass
 
         threading.Thread(target=worker_write, daemon=True).start()
 
@@ -2779,7 +3474,7 @@ def corvette_summary(root: dict) -> tuple[list[dict], int | None, str]:
 
 def choose_non_active_corvette(summary: list[dict]) -> dict:
     for item in summary:
-        if not item.get("is_active") and int(item.get("object_count", 0)) > 0:
+        if item.get("is_active") is False and int(item.get("object_count", 0)) > 0:
             return item
     raise RuntimeError("No non-active Corvette with Objects[] was found for this self-test.")
 
@@ -2827,6 +3522,9 @@ def run_headless_self_test(source_save: str, target_save: str) -> dict:
     target_needs_restore = False
 
     try:
+        if os.path.normcase(os.path.realpath(source_save)) == os.path.normcase(os.path.realpath(target_save)):
+            raise RuntimeError("Source and target must be separate copied save folders for self-test.")
+        require_game_stopped()
         source_platform = resolve_platform_format(source_save, restore_file, "Auto-detect")
         target_platform = resolve_platform_format(target_save, restore_file, "Auto-detect")
         report["source_platform"] = source_platform
@@ -2848,8 +3546,6 @@ def run_headless_self_test(source_save: str, target_save: str) -> dict:
             active_item_index = active_item.get("shipownership_index")
             if source_active_index is not None and active_item_index is not None:
                 guard_blocks = int(active_item_index) == int(source_active_index)
-            elif source_active_seed and active_item.get("seed"):
-                guard_blocks = active_item.get("seed") == source_active_seed
             if not guard_blocks:
                 raise RuntimeError("Active Corvette detection succeeded, but the guard condition did not match it.")
             report["active_guard_checked"] = True
@@ -2857,6 +3553,8 @@ def run_headless_self_test(source_save: str, target_save: str) -> dict:
             report["steps"].append("active_guard")
 
         source_pick = choose_non_active_corvette(source_summary)
+        if source_active_index is None or source_pick.get("shipownership_index") is None:
+            raise RuntimeError("Cannot verify that the self-test source Corvette is non-active.")
         source_bases = find_player_ship_bases(source_root)
         source_objects = get_base_objects(source_bases[int(source_pick["index"])])
         wrapper = build_wrapper(source_objects, f"Self Test Export - {source_pick['name']}", "EXE self-test")
@@ -2871,14 +3569,22 @@ def run_headless_self_test(source_save: str, target_save: str) -> dict:
         report["steps"].append("export_build")
 
         _, target_root_before = load_converted_root(target_save, target_dirs["import_work_dir"], target_dirs["save_id"], slot_num, restore_file)
-        target_summary_before, _target_active_index, _target_active_seed = corvette_summary(target_root_before)
-        target_pick = choose_non_active_corvette(target_summary_before)
-        target_before = dict(target_pick)
-        target_before["objects_hash"] = hash_jsonable(
-            get_base_objects(find_player_ship_bases(target_root_before)[int(target_pick["index"])])
-        )
-        if target_before["objects_hash"] == source_hash:
-            raise RuntimeError("Target Corvette already matches the exported build; import self-test cannot prove a change.")
+        target_summary_before, target_active_index, _target_active_seed = corvette_summary(target_root_before)
+        if target_active_index is None:
+            raise RuntimeError("Cannot verify the active ship in the self-test target save.")
+        target_bases_before = find_player_ship_bases(target_root_before)
+        target_pick = None
+        target_before = None
+        for candidate in target_summary_before:
+            if candidate.get("is_active") is not False or candidate.get("shipownership_index") is None:
+                continue
+            candidate_hash = hash_jsonable(get_base_objects(target_bases_before[int(candidate["index"])]))
+            if candidate_hash != source_hash:
+                target_pick = candidate
+                target_before = dict(candidate, objects_hash=candidate_hash)
+                break
+        if target_pick is None:
+            raise RuntimeError("No verified non-active target Corvette has a different build for the self-test.")
         report["import_target_before"] = target_before
         report["steps"].append("target_convert")
 
@@ -2886,7 +3592,6 @@ def run_headless_self_test(source_save: str, target_save: str) -> dict:
         report["backup_dir"] = backup_dir
         report["steps"].append("backup")
 
-        target_bases_before = find_player_ship_bases(target_root_before)
         parent, key = get_base_objects_ref(target_bases_before[int(target_pick["index"])])
         if parent is None:
             raise RuntimeError("Could not locate Objects[] in the selected target Corvette during self-test.")
@@ -2897,6 +3602,7 @@ def run_headless_self_test(source_save: str, target_save: str) -> dict:
         with open(tmp_json, "w", encoding="utf-8") as f:
             json.dump(target_root_before, f, ensure_ascii=False)
         try:
+            require_game_stopped()
             convert_json_to_savehg(target_platform, tmp_json, target_save, target_dirs["import_work_dir"], restore_file)
             convert_json_to_savehg(target_platform, tmp_json, target_save, target_dirs["import_work_dir"], auto_file)
         finally:

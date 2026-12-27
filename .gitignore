@@ -1,4 +1,34 @@
+# Portable runtimes and generated packages are distributed separately.
+/python/
+/libNOM/
+/.venv/
+/build/
+/dist/
+/releases/
+/experiments/
+/1.1-beta-test/
+/NMS-CBST_*.zip
+/NMS-CBST_*.tar.gz
+
+# Game saves, workspaces, and local settings must not be committed.
+/test-saves/
+/test_saves/
+/local_test_saves/
+/NMS_CorvetteTool/
+/st_*/
+/DefaultUser/
+/wgs/
+/xgs/
+/MicrosoftWorkspace/
+Backups/
+containers.index
+*.hg
+*.vdf
 nms_corvette_tool_settings.json
+
+# Build artifacts and caches.
+microsoft_helper/bin/
+microsoft_helper/obj/
 __pycache__/
-*.pyc
-build/
+*.py[cod]
+*.log

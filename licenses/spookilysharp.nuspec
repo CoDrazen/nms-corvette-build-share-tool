@@ -1,0 +1,22 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2012/06/nuspec.xsd">
+  <metadata>
+    <id>SpookilySharp</id>
+    <version>1.2.0</version>
+    <authors>Jon Hanna</authors>
+    <owners>Jon Hanna</owners>
+    <licenseUrl>https://opensource.org/licenses/MIT</licenseUrl>
+    <projectUrl>https://github.com/JonHanna/SpookilySharp/</projectUrl>
+    <requireLicenseAcceptance>true</requireLicenseAcceptance>
+    <description>A .NET/Mono implementation of Bob Jenkins’ SpookyHash version 2. Offers 32-, 64- and 128-bit hashes of strings, char and byte arrays, streams and any type of object represented by an array of simple types.</description>
+    <summary>.NET/Mono implementation of SpookyHash</summary>
+    <copyright>© 2014–2017 Jon Hanna</copyright>
+    <tags>SpookyHash hashcode hash hashing</tags>
+    <dependencies>
+      <group targetFramework=".NETStandard2.0">
+        <dependency id="Mnemosyne" version="1.1.0.2" exclude="Build,Analyzers" />
+      </group>
+    </dependencies>
+    <title>Spookily Sharp</title>
+  </metadata>
+</package>
